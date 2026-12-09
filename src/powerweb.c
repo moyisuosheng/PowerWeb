@@ -72,21 +72,63 @@ static char             g_statePath[MAX_PATH + 32];
 
 static long long now_ts(void) { return (long long)time(NULL); }
 
+static void tray_balloon(const char *msg);
+
+/*
+ * 日志同时落到 exe 目录的 powerweb.log：
+ * --hidden 时没有控制台，出了故障只能靠文件回溯。
+ * 超过 1MB 就清空重来，避免无限增长。
+ */
+static FILE *log_file(void) {
+    static FILE *f;
+    static int   tried;
+
+    if (f) return f;
+    if (tried) return NULL;
+    tried = 1;
+    if (g_exeDir[0] == '\0') return NULL;
+
+    {
+        char  path[MAX_PATH + 32];
+        FILE *probe;
+
+        snprintf(path, sizeof path, "%s\\powerweb.log", g_exeDir);
+        probe = fopen(path, "rb");
+        if (probe) {
+            long sz;
+            fseek(probe, 0, SEEK_END);
+            sz = ftell(probe);
+            fclose(probe);
+            if (sz > 1024 * 1024) remove(path);
+        }
+        f = fopen(path, "ab");
+    }
+    return f;
+}
+
 static void logmsg(const char *fmt, ...) {
     char          tbuf[32];
+    char          line[1024];
     time_t        t = time(NULL);
     struct tm    *tmv = localtime(&t);
+    FILE         *f;
     va_list       ap;
 
     if (tmv) strftime(tbuf, sizeof tbuf, "%H:%M:%S", tmv);
     else     strcpy(tbuf, "--:--:--");
 
-    printf("[%s] ", tbuf);
     va_start(ap, fmt);
-    vprintf(fmt, ap);
+    vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
-    printf("\n");
+
+    printf("[%s] %s\n", tbuf, line);
     fflush(stdout);
+
+    f = log_file();
+    if (f) {
+        fprintf(f, "[%s] %s\n", tbuf, line);
+        fflush(f);
+    }
 }
 
 static void fmt_ts(long long ts, const char *fmt, char *out, size_t n) {
@@ -134,13 +176,22 @@ static int run_cmd(const char *cmd_ascii) {
 
 static int action_shutdown(const char *action, long long seconds) {
     char cmd[256];
+    int  code;
 
     /* 先撤掉已有计划，避免 Windows 报“已存在关机计划” */
     run_cmd("shutdown.exe /a");
 
-    snprintf(cmd, sizeof cmd, "shutdown.exe %s /t %lld",
+    /*
+     * /f 必须显式写：Windows 只在“超时时间大于 0”时才隐式加 /f，
+     * /t 0 不会。少了 /f 就成了优雅关机——只要有一个程序挂着未保存
+     * 的内容，就会弹出“这些应用阻止关机”等人点“仍要关机”，
+     * 远程拿手机操作时没人点，机器就一直不关。
+     */
+    snprintf(cmd, sizeof cmd, "shutdown.exe %s /f /t %lld",
              (strcmp(action, "restart") == 0) ? "/r" : "/s", seconds);
-    return run_cmd(cmd);
+    code = run_cmd(cmd);
+    logmsg("%s -> 退出码 %d", cmd, code);
+    return code;
 }
 
 static int action_cancel(void) { return run_cmd("shutdown.exe /a"); }
@@ -540,7 +591,13 @@ static void api_schedule(SOCKET s, const char *body) {
         LeaveCriticalSection(&g_lock);
 
         Sleep(400);
-        action_shutdown(action, 0);
+        code = action_shutdown(action, 0);
+        if (code != 0) {
+            snprintf(msg, sizeof msg, "立即%s被系统拒绝（退出码 %d），详见 powerweb.log",
+                     label, code);
+            logmsg("%s", msg);
+            tray_balloon(msg);
+        }
         return;
     }
 
@@ -681,10 +738,13 @@ static void handle_conn(SOCKET s) {
             keyBuf[i] = '\0';
         }
         if (strcmp(keyBuf, g_key) != 0) {
+            logmsg("拒绝 %s %s：密钥不正确（来自手机时最容易是这个）", method, path);
             send_json(s, "{\"ok\":false,\"error\":\"访问密钥不正确\"}", 401);
             goto done;
         }
     }
+
+    logmsg("请求 %s %s", method, path);
 
     /* ---- 路由 ---- */
     if (strcmp(path, "/api/status") == 0) {
@@ -828,6 +888,27 @@ static void tray_remove(void) {
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         g_trayShown = 0;
     }
+}
+
+/* 气球提示：操作失败时给用户一个看得见的反馈（--hidden 下 console 不可见） */
+static void tray_balloon(const char *msg) {
+    NOTIFYICONDATAW nid;
+    wchar_t         buf[256];
+
+    if (!g_trayShown) return;
+    buf[0] = L'\0';
+    MultiByteToWideChar(CP_UTF8, 0, msg, -1, buf, 256);
+    if (buf[0] == L'\0') return;
+
+    memset(&nid, 0, sizeof nid);
+    nid.cbSize      = sizeof nid;
+    nid.hWnd        = tray_window();
+    nid.uID         = 1;
+    nid.uFlags      = NIF_INFO;
+    nid.dwInfoFlags = NIIF_WARNING;
+    wcsncpy(nid.szInfoTitle, L"PowerWeb", 63);
+    wcsncpy(nid.szInfo, buf, 255);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 static void tray_add(void) {

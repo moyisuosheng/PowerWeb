@@ -12,7 +12,7 @@
 #   make zip                      打出发布压缩包
 #   make clean
 
-VERSION  ?= 1.0.0
+VERSION  ?= 1.0.3
 comma    := ,
 VER_NUM  ?= $(subst .,$(comma),$(VERSION))
 
